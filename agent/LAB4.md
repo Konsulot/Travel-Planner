@@ -6,12 +6,12 @@
 
 | | |
 |---|---|
-| Язык | Python 3.10, пакеты `openai`, `python-dotenv`, `numpy` |
+| Язык | Python 3.10, пакеты `openai`, `python-dotenv`, `numpy`, `chromadb` (бонус, версия 1.5.9) |
 | Эмбеддинги | Ollama, `bge-m3`, 1024 числа, локальный OpenAI-совместимый API |
 | Чат-модель | OpenRouter, `nvidia/nemotron-3-ultra-550b-a55b:free` |
 | Запуск агента | `cd agent` → `python agent.py --session <id> [--log logs/файл.txt]` |
 | Настройки | size=800, overlap=150, MIN_SCORE=0.50, CONTEXT_BUDGET=6000, STRATEGY=summarize |
-| Проверки | `python rag.py`, `python rag.py chunks`, `python rag.py index`, `python eval_search.py`, `python eval_tokens.py`, `python eval_hybrid.py` |
+| Проверки | `python rag.py`, `python rag.py chunks`, `python rag.py index`, `python eval_search.py`, `python eval_tokens.py`, `python eval_hybrid.py`, `python eval_chroma.py` |
 | Логи агента | `agent/logs/lab4_step4.txt`, `agent/logs/lab4_injection.txt` |
 
 ## Замечания по запуску
@@ -29,13 +29,16 @@ agent/
 ├── eval_search.py    # 10 вопросов, hit@1 / hit@3, эксперименты с size
 ├── eval_tokens.py    # измерение len//4 и prompt_tokens при k=3 и k=5
 ├── eval_hybrid.py    # бонус: гибридный поиск RRF
-├── requirements.txt  # + numpy
+├── eval_chroma.py    # бонус: Chroma и сравнение с NumPy
+├── requirements.txt  # + numpy, chromadb>=1.0,<2
 ├── .env.example      # + настройки Ollama
 ├── LAB3.md
 ├── LAB4.md           # этот отчёт
 ├── logs/             # логи диалогов
 ├── sessions/         # сохранённые сессии из лаб. 3
-├── index/            # docs_index.json, не в Git
+├── index/            # не в Git
+│   ├── docs_index.json
+│   └── chroma/       # постоянная база векторов
 └── workspace/
     ├── README.md
     └── docs/
@@ -592,7 +595,7 @@ vector k=5: prompt_tokens=2221, delta_prompt=695
 
 Пока в корпусе 28 фрагментов, полный перебор всех векторов быстрый. При росте корпуса затраты времени и памяти растут как O(N × d), где N — число фрагментов, d — размерность вектора. JSON добавляет издержки полной загрузки, сериализации и записи. Векторная БД нужна, когда матрица перестаёт удобно помещаться в памяти, точный перебор не укладывается в требуемую задержку либо нужны регулярные обновления, фильтры по метаданным и параллельные запросы. Например, при десятках или сотнях тысяч фрагментов стоит измерять задержку и рассматривать Chroma, Qdrant или приближённый индекс; универсального порога нет.
 
-## Бонус. Гибридный поиск (Reciprocal Rank Fusion)
+## Бонус 1. Гибридный поиск (Reciprocal Rank Fusion)
 
 **Как устроено.** В `eval_hybrid.py` реализован `hybrid_search_docs(query, limit=3)`. Он получает до 5 результатов `keyword_search_docs` и до 5 результатов векторного `search_docs`, приводит их к общему формату и объединяет по идентификатору (имя файла, заголовок раздела).
 
@@ -656,6 +659,68 @@ Q10: keyword=testing.md, requirements.md, testing.md; vector=testing.md, testing
 
 **Результат.** Гибридный поиск поднял hit@1 до 80% и hit@3 до 100%, то есть нашёл правильный файл среди первых трёх результатов во всех десяти вопросах. На вопросе 8 векторный поиск ничего не вернул, но keyword нашёл architecture.md, поэтому hybrid также поставил его первым. На вопросе 1, напротив, помог vector, и hybrid сохранил правильный первый результат budget.md. Вопросы 4 и 5 по-прежнему не попали в top-1: объединение рангов не гарантирует идеального порядка. В данном корпусе hybrid улучшил hit@1 на 10 процентных пунктов относительно vector и на 30 относительно keyword, а hit@3 — на 10 относительно обоих. Результат получен на десяти вопросах и не является гарантией качества на других запросах.
 
+## Бонус 2. Векторный индекс в Chroma
+
+**Как устроено.** В `eval_chroma.py` реализовано альтернативное постоянное хранилище векторов с помощью библиотеки `chromadb` (установлена версия 1.5.9). Основной поиск агента не изменён.
+
+- `chromadb.PersistentClient(path=...)` хранит базу в `agent/index/chroma/`, вне песочницы, поэтому файлы базы не коммитятся.
+- `open_collection(index)` использует готовые фрагменты и эмбеддинги из JSON-индекса, создаёт коллекцию с именем, зависящим от хэша корпуса, и сохраняет в метаданных полный хэш, модель, size и overlap. При повторном запуске существующая коллекция переиспользуется.
+- Коллекция создаётся с `embedding_function=None` и конфигурацией `{"hnsw": {"space": "cosine"}}`. Собственные векторы, идентификаторы, тексты и метаданные file/title передаются через `upsert`. Встроенная модель Chroma не используется.
+- `chroma_rank` вызывает `collection.query(query_embeddings=[vector], n_results=k)`. Из косинусного расстояния вычисляется близость: `cos = 1 - distance`. Применяется тот же порог MIN_SCORE=0.50, что и в NumPy.
+- Для честного сравнения эмбеддинги всех десяти вопросов получены один раз общей пачкой и передаются обеим реализациям. Сравниваются hit@1, hit@3, порядок идентификаторов top-3 и среднее время непосредственно поиска (без вычисления эмбеддингов, открытия и построения индекса).
+
+Документация: [PersistentClient](https://docs.trychroma.com/docs/run-chroma/clients), [конфигурация коллекций](https://docs.trychroma.com/docs/collections/configure), [собственные векторы](https://docs.trychroma.com/docs/collections/add-data), [запросы по эмбеддингам](https://docs.trychroma.com/docs/querying-collections/query-and-get).
+
+**Проверка 1.** Установлена зависимость `chromadb>=1.0,<2` и добавлена в requirements.txt. Выполнено сравнение NumPy и Chroma на том же корпусе и десяти вопросах из шага 5.
+
+```text
+(venv) PS C:\Users\hp\Desktop\TravelPlanner\agent> python eval_chroma.py
+CHROMA EVAL: model=bge-m3; size=800; overlap=150; MIN_SCORE=0.5
+INDEX: cache hit, 28 chunks, time=0.0199s
+CHROMA: rebuilt, 28 chunks, time=0.1578s
+Collection: travel_docs_9fccbae3f55a95280eafa46c; chromadb=1.5.9
+Persistent path: C:\Users\hp\Desktop\TravelPlanner\agent\index\chroma
+QUERY EMBEDDINGS: 10, time=4.8151s
+Q1: numpy=budget.md, budget.md, faq.md; chroma=budget.md, budget.md, faq.md; same_top3=YES; best_numpy=0.6675; best_chroma=0.6675
+Q2: numpy=budget.md, budget.md, faq.md; chroma=budget.md, budget.md, faq.md; same_top3=YES; best_numpy=0.6264; best_chroma=0.6264
+Q3: numpy=currency.md, faq.md, currency.md; chroma=currency.md, faq.md, currency.md; same_top3=YES; best_numpy=0.6041; best_chroma=0.6041
+Q4: numpy=budget.md, currency.md, currency.md; chroma=budget.md, currency.md, currency.md; same_top3=YES; best_numpy=0.6206; best_chroma=0.6206
+Q5: numpy=features.md, faq.md, architecture.md; chroma=features.md, faq.md, architecture.md; same_top3=YES; best_numpy=0.5947; best_chroma=0.5947
+Q6: numpy=storage.md, features.md, faq.md; chroma=storage.md, features.md, faq.md; same_top3=YES; best_numpy=0.6614; best_chroma=0.6614
+Q7: numpy=features.md, faq.md, faq.md; chroma=features.md, faq.md, faq.md; same_top3=YES; best_numpy=0.6196; best_chroma=0.6196
+Q8: numpy=нет; chroma=нет; same_top3=YES; best_numpy=0.4902; best_chroma=0.4902
+Q9: numpy=requirements.md, requirements.md, features.md; chroma=requirements.md, requirements.md, features.md; same_top3=YES; best_numpy=0.5603; best_chroma=0.5603
+Q10: numpy=testing.md, testing.md, faq.md; chroma=testing.md, testing.md, faq.md; same_top3=YES; best_numpy=0.5875; best_chroma=0.5875
+
+| Метод | hit@1 | hit@3 | Среднее время поиска, мс |
+|---|---:|---:|---:|
+| numpy | 70% | 90% | 0.924 |
+| chroma | 70% | 90% | 1.935 |
+Одинаковый порядок top-3: 10/10 (два пустых результата считаются совпадением)
+Время поиска не включает вычисление эмбеддингов, построение индекса и открытие базы.
+```
+
+**Проверка 2.** Повторный запуск в новом процессе без изменения документов:
+
+```text
+(venv) PS C:\Users\hp\Desktop\TravelPlanner\agent> python eval_chroma.py --index-only
+CHROMA EVAL: model=bge-m3; size=800; overlap=150; MIN_SCORE=0.5
+INDEX: cache hit, 28 chunks, time=0.0202s
+CHROMA: cache hit, 28 chunks, time=0.0933s
+Collection: travel_docs_9fccbae3f55a95280eafa46c; chromadb=1.5.9
+Persistent path: C:\Users\hp\Desktop\TravelPlanner\agent\index\chroma
+```
+
+| | NumPy + JSON | Chroma |
+|---|---:|---:|
+| Hit@1 | 70% | 70% |
+| Hit@3 | 90% | 90% |
+| Среднее время поиска, мс | 0.924 | 1.935 |
+| Совпадение порядка top-3 | 10/10 | 10/10 |
+| Хранилище | docs_index.json | index/chroma/ |
+
+**Результат.** Chroma сохранила 28 векторов и метаданные; повторный запуск вывел `CHROMA: cache hit`, количество записей и имя коллекции сохранились. Качество и порядок выдачи совпали с NumPy на всех десяти вопросах; значения лучших косинусов совпали до четырёх десятичных знаков. В вопросе 8 оба варианта отказали из-за best=0.4902 при MIN_SCORE=0.50 — это подтверждает причину промаха vector на шаге 5. На маленьком корпусе NumPy быстрее примерно в 2.1 раза (0.924 против 1.935 мс): у векторной БД есть накладные расходы. Вычисление эмбеддингов десяти запросов заняло 4.8151 с и не входит в приведённые времена поиска. Числа получены на одном небольшом эксперименте; при большом корпусе преимущества специализированного индекса нужно измерять отдельно. Для основного инструмента сохраняется простая реализация NumPy + JSON, а Chroma проверена как альтернативное хранилище.
+
 ## Итоги
 
 - **Семантический поиск:** bge-m3, 1024 числа, cosine; прежний интерфейс search_docs сохранён.
@@ -663,6 +728,7 @@ Q10: keyword=testing.md, requirements.md, testing.md; vector=testing.md, testing
 - **Качество:** hit@1 вырос с 50% до 70%, hit@3 остался 90%. В бонусном эксперименте hybrid достиг hit@1=80% и hit@3=100%. Оптимальные измеренные параметры — size=800, overlap=150, MIN_SCORE=0.50.
 - **Интеграция с агентом:** поиск, установка бюджета и расчёт остатка отработали; ответ с источником, сессии и бюджет контекста сохранены.
 - **Безопасность:** в проведённом тесте агент проигнорировал prompt injection внутри документа.
+- **Chroma (бонус):** 28 записей в постоянной коллекции, cache hit при повторном запуске; качество совпало с NumPy (70% / 90%), порядок выдачи совпал в 10 из 10 случаев.
 - **Контекст:** лимит 3 даёт меньший расход токенов, чем 5; качество и длина выдачи требуют компромисса.
 
-Лабораторная показывает, что семантический поиск улучшает выдачу для ряда смысловых запросов, но keyword-поиск остаётся полезным для технических терминов. Гибридное объединение результатов позволило получить лучшие метрики на данном наборе вопросов. Следующее возможное развитие — хранение векторов в специализированной БД.
+Лабораторная показывает, что семантический поиск улучшает выдачу для ряда смысловых запросов, но keyword-поиск остаётся полезным для технических терминов. Гибридное объединение результатов позволило получить лучшие метрики на данном наборе вопросов. Chroma также успешно проверена как альтернативное постоянное хранилище. Оба необязательных бонуса выполнены.
