@@ -1,4 +1,4 @@
-"""Лабораторная №4: семантический поиск (шаги 1–3)."""
+"""Лабораторная №4: семантический поиск (шаги 1–4)."""
 import argparse
 import hashlib
 import json
@@ -18,6 +18,8 @@ DOCS_DIR = Path(__file__).parent / "workspace" / "docs"
 INDEX_PATH = Path(__file__).parent / "index" / "docs_index.json"
 CHUNK_SIZE = 800
 CHUNK_OVERLAP = 150
+MIN_SCORE = float(os.getenv("RAG_MIN_SCORE", "0.50"))
+SNIPPET_CHARS = 400
 HEADING = re.compile(r"^\s{0,3}(#{1,3})[ \t]+(.+?)\s*$")
 
 
@@ -233,16 +235,80 @@ def load_or_build_index(size=CHUNK_SIZE, overlap=CHUNK_OVERLAP):
     return index
 
 
+def rank_chunks(query, size=CHUNK_SIZE, overlap=CHUNK_OVERLAP):
+    """Возвращает фрагменты, отсортированные по косинусной близости."""
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("Запрос не должен быть пустым")
+    index = load_or_build_index(size, overlap)
+    if not index["chunks"]:
+        return []
+
+    query_vector = np.asarray(embed([query])[0], dtype=float)
+    matrix = np.asarray(index["vectors"], dtype=float)
+    if matrix.ndim != 2 or matrix.shape[1] != query_vector.size:
+        raise RuntimeError("Размерность запроса и индекса не совпадает")
+
+    # Косинусная близость векторизованно для всех фрагментов.
+    dots = matrix @ query_vector
+    norms = np.linalg.norm(matrix, axis=1) * np.linalg.norm(query_vector)
+    scores = np.divide(dots, norms, out=np.zeros_like(dots), where=norms > 0)
+    scores = np.clip(scores, -1.0, 1.0)
+    ordering = np.argsort(-scores, kind="stable")
+    return [
+        {**index["chunks"][i], "score": float(scores[i])}
+        for i in ordering
+    ]
+
+
+def render_results(ranked, limit=3, min_score=MIN_SCORE):
+    """Формат ответа инструмента, одинаковый для CLI и агента."""
+    limit = int(limit)
+    if not 1 <= limit <= 5:
+        raise ValueError("limit должен быть от 1 до 5")
+    if not ranked:
+        return "ОШИБКА: docs/ пуста — нет фрагментов для поиска."
+    best = ranked[0]["score"]
+    if best < min_score:
+        return (f"ОШИБКА: нет похожих фрагментов "
+                f"(лучший cos={best:.4f}, порог={min_score:.4f}).")
+
+    lines = []
+    for hit in ranked[:limit]:
+        text = " ".join(hit["text"].split())
+        if len(text) > SNIPPET_CHARS:
+            text = text[:SNIPPET_CHARS - 1] + "…"
+        lines.append(f"[{hit['file']} § {hit['title']}] cos={hit['score']:.4f}\n{text}")
+    return "\n\n".join(lines)
+
+
+def search_docs(query, limit=3):
+    """Векторный поиск с прежним интерфейсом инструмента."""
+    limit = int(limit)
+    if not 1 <= limit <= 5:
+        raise ValueError("limit должен быть от 1 до 5")
+    return render_results(rank_chunks(query), limit)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Лабораторная №4")
-    parser.add_argument("mode", nargs="?", choices=["embed", "chunks", "index"], default="embed")
+    parser.add_argument("mode", nargs="?", choices=["embed", "chunks", "index", "search"], default="embed")
     parser.add_argument("--size", type=int, default=CHUNK_SIZE)
     parser.add_argument("--overlap", type=int, default=CHUNK_OVERLAP)
+    parser.add_argument("--query")
+    parser.add_argument("--limit", type=int, default=3)
+    parser.add_argument("--min-score", type=float, default=MIN_SCORE)
     args = parser.parse_args()
     if args.mode == "chunks":
         demo_chunks()
     elif args.mode == "index":
         index = load_or_build_index(args.size, args.overlap)
         print(f"Модель: {index['model']}; size={index['size']}; overlap={index['overlap']}")
+    elif args.mode == "search":
+        if not args.query:
+            parser.error("Для search укажите --query")
+        ranked = rank_chunks(args.query, args.size, args.overlap)
+        if ranked:
+            print(f"SEARCH: best={ranked[0]['score']:.4f}; MIN_SCORE={args.min_score:.4f}")
+        print(render_results(ranked, args.limit, args.min_score))
     else:
         demo()
