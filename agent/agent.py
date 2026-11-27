@@ -147,7 +147,7 @@ def doc_paragraphs():
             yield str(full.relative_to(WORKSPACE)), heading, block
 
 
-def search_docs(query, limit=3):
+def keyword_search_docs(query, limit=3):
     """Keyword-поиск по абзацам docs/: регистр не важен, query разбивается на слова.
     Для каждого найденного слова запроса: score += idf × (1 + 0.5, если слово в заголовке)
     + 0.1 за каждое повторное вхождение. idf — вес редкости: слово, которое есть почти
@@ -192,6 +192,10 @@ def search_docs(query, limit=3):
 
 
 # ---------- проектные инструменты Travel Planner ----------
+
+# До шага 4 агент продолжает использовать прежний поиск.
+search_docs = keyword_search_docs
+
 
 def load_travel():
     """Читает travel.json; если файла нет — возвращает пустую поездку."""
